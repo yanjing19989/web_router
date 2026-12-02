@@ -406,11 +406,17 @@ class ProcessManager:
                     stack.append(child.pid)
         return processes
 
+    @staticmethod
+    def _job_pids(runtime: RuntimeProcess) -> list[int] | None:
+        pids_fn = getattr(runtime.job, "pids", None)
+        return pids_fn() if callable(pids_fn) else None
+
     @classmethod
     def _sample_runtime(
         cls,
         runtime: RuntimeProcess,
         children_map: dict[int, list[Any]] | None = None,
+        job_pids: list[int] | None = None,
     ) -> dict:
         if psutil is None:
             return {
@@ -422,17 +428,32 @@ class ProcessManager:
                 "uptime_seconds": int(time.monotonic() - runtime.started_at),
             }
 
-        try:
-            root = psutil.Process(runtime.process.pid)
-            processes = cls._collect_tree(root, children_map)
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            return cls._stopped_metrics()
-
         cpu_percent = 0.0
         memory_uss_bytes = 0
         memory_vms_bytes = 0
         live_pids: set[int] = set()
         with runtime.lock:
+            if job_pids is not None:
+                processes: list[Any] = []
+                for pid in job_pids:
+                    cached = runtime.cpu_processes.get(pid)
+                    if cached is not None:
+                        processes.append(cached)
+                        continue
+                    try:
+                        processes.append(psutil.Process(pid))
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        continue
+                if not processes:
+                    runtime.cpu_processes.clear()
+                    return cls._stopped_metrics()
+            else:
+                try:
+                    root = psutil.Process(runtime.process.pid)
+                    processes = cls._collect_tree(root, children_map)
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    return cls._stopped_metrics()
+
             for process in processes:
                 try:
                     live_pids.add(process.pid)
@@ -467,7 +488,7 @@ class ProcessManager:
                 if runtime.job is not None:
                     runtime.job.close()
                 return self._stopped_metrics()
-        return self._sample_runtime(runtime)
+        return self._sample_runtime(runtime, job_pids=self._job_pids(runtime))
 
     def metrics_all(self, project_ids: list[str]) -> dict[str, dict]:
         active: list[tuple[str, RuntimeProcess]] = []
@@ -486,9 +507,20 @@ class ProcessManager:
                     active.append((project_id, runtime))
         if not active:
             return results
-        children_map = self._build_children_map() if psutil is not None else None
+        job_pids_map = {
+            project_id: self._job_pids(runtime)
+            for project_id, runtime in active
+        }
+        needs_children_map = psutil is not None and any(
+            pids is None for pids in job_pids_map.values()
+        )
+        children_map = self._build_children_map() if needs_children_map else None
         for project_id, runtime in active:
-            results[project_id] = self._sample_runtime(runtime, children_map)
+            results[project_id] = self._sample_runtime(
+                runtime,
+                children_map=children_map,
+                job_pids=job_pids_map[project_id],
+            )
         return results
 
     @classmethod
@@ -524,15 +556,25 @@ class ProcessManager:
                     pass
             return
 
-        children_map = cls._build_children_map() if len(runtimes) > 1 else None
+        job_pids_list = [cls._job_pids(runtime) for runtime in runtimes]
+        fallback_count = sum(pids is None for pids in job_pids_list)
+        children_map = cls._build_children_map() if fallback_count > 1 else None
         processes: list[Any] = []
         seen: set[int] = set()
-        for runtime in runtimes:
-            try:
-                root = psutil.Process(runtime.process.pid)
-                tree = cls._collect_tree(root, children_map)
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                continue
+        for runtime, job_pids in zip(runtimes, job_pids_list):
+            if job_pids is not None:
+                tree = []
+                for pid in job_pids:
+                    try:
+                        tree.append(psutil.Process(pid))
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        continue
+            else:
+                try:
+                    root = psutil.Process(runtime.process.pid)
+                    tree = cls._collect_tree(root, children_map)
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
             for proc in reversed(tree):
                 if proc.pid not in seen:
                     seen.add(proc.pid)

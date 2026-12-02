@@ -324,7 +324,9 @@ if os.name == "nt":
     kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+    JobObjectBasicProcessIdList = 3
     JobObjectExtendedLimitInformation = 9
+    ERROR_MORE_DATA = 234
     PROCESS_SET_QUOTA = 0x0100
     PROCESS_TERMINATE = 0x0001
 
@@ -376,6 +378,10 @@ if os.name == "nt":
     _kernel32_last_error = ctypes.WinDLL("kernel32", use_last_error=True)
     _kernel32_last_error.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
     _kernel32_last_error.CreateMutexW.restype = wintypes.HANDLE
+    _kernel32_last_error.QueryInformationJobObject.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+    ]
+    _kernel32_last_error.QueryInformationJobObject.restype = wintypes.BOOL
     ERROR_ALREADY_EXISTS = 183
 
 
@@ -1035,6 +1041,7 @@ class ProcessJob:
 
     def __init__(self) -> None:
         self._handle: int | None = None
+        self._assigned = False
         if os.name != "nt":
             return
         handle = kernel32.CreateJobObjectW(None, None)
@@ -1058,7 +1065,10 @@ class ProcessJob:
             return False
         raw_handle = getattr(process, "_handle", None)
         if raw_handle:
-            return bool(kernel32.AssignProcessToJobObject(self._handle, int(raw_handle)))
+            ok = bool(kernel32.AssignProcessToJobObject(self._handle, int(raw_handle)))
+            if ok:
+                self._assigned = True
+            return ok
         pid = getattr(process, "pid", None)
         if not pid:
             return False
@@ -1066,9 +1076,39 @@ class ProcessJob:
         if not proc_handle:
             return False
         try:
-            return bool(kernel32.AssignProcessToJobObject(self._handle, proc_handle))
+            ok = bool(kernel32.AssignProcessToJobObject(self._handle, proc_handle))
+            if ok:
+                self._assigned = True
+            return ok
         finally:
             kernel32.CloseHandle(proc_handle)
+
+    def pids(self) -> list[int] | None:
+        if os.name != "nt" or not self._handle or not self._assigned:
+            return None
+        capacity = 64
+        while capacity <= 4096:
+            class _PidList(ctypes.Structure):
+                _fields_ = [
+                    ("NumberOfAssignedProcesses", wintypes.DWORD),
+                    ("NumberOfProcessIdsInList", wintypes.DWORD),
+                    ("ProcessIdList", ctypes.c_size_t * capacity),
+                ]
+
+            info = _PidList()
+            if _kernel32_last_error.QueryInformationJobObject(
+                self._handle,
+                JobObjectBasicProcessIdList,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+                None,
+            ):
+                count = min(int(info.NumberOfProcessIdsInList), capacity)
+                return [int(info.ProcessIdList[i]) for i in range(count) if info.ProcessIdList[i]]
+            if ctypes.get_last_error() != ERROR_MORE_DATA:
+                return None
+            capacity *= 2
+        return None
 
     def terminate(self, exit_code: int = 1) -> bool:
         if os.name != "nt" or not self._handle:

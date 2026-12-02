@@ -786,3 +786,66 @@ def test_file_picker_endpoint_passes_initial_dir(tmp_path: Path, monkeypatch) ->
         assert resp.status_code == 200
         assert resp.json()["path"] == str(project_dir / "run.py")
         assert captured == [("选择项目启动文件", str(project_dir.resolve()))]
+
+
+def test_metrics_uses_job_pids_without_full_process_scan(monkeypatch) -> None:
+    class FakeMem:
+        def __init__(self, uss: int, vms: int) -> None:
+            self.uss = uss
+            self.vms = vms
+
+    class FakeProc:
+        def __init__(self, pid: int, cpu: float, uss: int, vms: int) -> None:
+            self.pid = pid
+            self._cpu = cpu
+            self._mem = FakeMem(uss, vms)
+
+        def children(self, recursive=False):
+            raise AssertionError("should not walk process tree when job pids exist")
+
+        def cpu_percent(self, interval=None) -> float:
+            return self._cpu
+
+        def memory_full_info(self) -> FakeMem:
+            return self._mem
+
+    class FakeJob:
+        def pids(self) -> list[int]:
+            return [100, 101]
+
+    class FakePopen:
+        pid = 100
+
+        def poll(self):
+            return None
+
+    procs = {
+        100: FakeProc(100, 1.0, 1000, 3000),
+        101: FakeProc(101, 2.5, 2500, 5000),
+    }
+
+    class FakePsutil:
+        NoSuchProcess = LookupError
+        AccessDenied = PermissionError
+
+        @staticmethod
+        def Process(pid: int) -> FakeProc:
+            return procs[pid]
+
+        @staticmethod
+        def process_iter(attrs=None):
+            raise AssertionError("should not call process_iter when job pids exist")
+
+    monkeypatch.setattr(launcher, "psutil", FakePsutil)
+    manager = launcher.ProcessManager()
+    manager._runtimes["p1"] = launcher.RuntimeProcess(FakePopen(), job=FakeJob())
+
+    single = manager.metrics("p1")
+    assert single["status"] == "running"
+    assert single["cpu_percent"] == 3.5
+    assert single["memory_uss_bytes"] == 3500
+    assert single["memory_vms_bytes"] == 8000
+
+    batched = manager.metrics_all(["p1"])
+    assert batched["p1"]["memory_uss_bytes"] == 3500
+    assert batched["p1"]["memory_vms_bytes"] == 8000
