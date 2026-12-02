@@ -230,8 +230,16 @@ def test_project_validation_errors(tmp_path: Path, monkeypatch) -> None:
         assert occupied_port.status_code == 409
         assert "已被占用" in occupied_port.json()["detail"]
 
+        missing_inspect = client.post("/api/projects/inspect", json={"path": str(tmp_path / "missing")})
+        assert missing_inspect.status_code == 422
+
+        monkeypatch.setattr(launcher, "port_is_available", lambda _: True)
         unknown = client.post("/api/projects/inspect", json={"path": str(project_dir)})
-        assert unknown.status_code == 422
+        assert unknown.status_code == 200
+        unknown_body = unknown.json()
+        assert unknown_body["matched"] is False
+        assert unknown_body["command"] == ""
+        assert unknown_body["detector"] == "未识别到启动文件"
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows process management")
@@ -690,3 +698,91 @@ def test_find_project_icon_skips_heavy_dirs_and_uses_cache(tmp_path: Path, monke
     # Negative cache prevents repeated rescans within TTL
     assert launcher.find_project_icon(project_dir) == (None, 0)
     assert scan_calls == 1
+
+def test_inspect_with_manual_entry_file_variants(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(launcher, "port_is_available", lambda _: True)
+    project_dir = tmp_path / "custom-proj"
+    project_dir.mkdir()
+    custom_py = project_dir / "server.py"
+    custom_py.write_text("print('hi')", encoding="utf-8")
+    fastapi_py = project_dir / "api.py"
+    fastapi_py.write_text("from fastapi import FastAPI\napp = FastAPI()", encoding="utf-8")
+    sub_dir = project_dir / "web"
+    sub_dir.mkdir()
+    sub_html = sub_dir / "home.html"
+    sub_html.write_text("<h1>ok</h1>", encoding="utf-8")
+    sub_pkg = project_dir / "frontend"
+    sub_pkg.mkdir()
+    (sub_pkg / "package.json").write_text(
+        json.dumps({"scripts": {"dev": "vite"}, "devDependencies": {"vite": "latest"}}),
+        encoding="utf-8",
+    )
+    js_entry = project_dir / "index.mjs"
+    js_entry.write_text("console.log('ok')", encoding="utf-8")
+
+    with LiveClient(tmp_path / "data") as client:
+        resp_py = client.post(
+            "/api/projects/inspect",
+            json={"path": str(project_dir), "entry_file": str(custom_py)},
+        )
+        assert resp_py.status_code == 200
+        body_py = resp_py.json()
+        assert body_py["matched"] is True
+        assert body_py["type"] == "python"
+        assert "server.py --host 127.0.0.1 --port {port}" in body_py["command"]
+        assert body_py["detector"] == "手动指定 · server.py"
+
+        resp_api = client.post(
+            "/api/projects/inspect",
+            json={"path": str(project_dir), "entry_file": str(fastapi_py)},
+        )
+        assert resp_api.status_code == 200
+        assert "uvicorn api:app" in resp_api.json()["command"]
+
+        resp_html = client.post(
+            "/api/projects/inspect",
+            json={"path": str(project_dir), "entry_file": str(sub_html)},
+        )
+        assert resp_html.status_code == 200
+        assert resp_html.json()["type"] == "static"
+        assert "--directory web" in resp_html.json()["command"]
+
+        resp_npm = client.post(
+            "/api/projects/inspect",
+            json={"path": str(project_dir), "entry_file": str(sub_pkg / "package.json")},
+        )
+        assert resp_npm.status_code == 200
+        assert resp_npm.json()["type"] == "npm"
+        assert "npm --prefix frontend run dev -- --host 127.0.0.1 --port {port}" == resp_npm.json()["command"]
+
+        resp_js = client.post(
+            "/api/projects/inspect",
+            json={"path": str(project_dir), "entry_file": str(js_entry)},
+        )
+        assert resp_js.status_code == 200
+        assert resp_js.json()["type"] == "npm"
+        assert resp_js.json()["command"] == "node index.mjs"
+
+        missing_entry = client.post(
+            "/api/projects/inspect",
+            json={"path": str(project_dir), "entry_file": str(project_dir / "nope.py")},
+        )
+        assert missing_entry.status_code == 422
+
+
+def test_file_picker_endpoint_passes_initial_dir(tmp_path: Path, monkeypatch) -> None:
+    project_dir = tmp_path / "proj"
+    project_dir.mkdir()
+    captured: list[tuple[str, str | None]] = []
+
+    def fake_select_file_native(title: str = "选择项目启动文件", initial_dir: str | None = None):
+        captured.append((title, initial_dir))
+        return str(project_dir / "run.py")
+
+    monkeypatch.setattr(launcher, "select_file_native", fake_select_file_native)
+
+    with LiveClient(tmp_path / "data") as client:
+        resp = client.post("/api/picker/file", json={"initial_dir": str(project_dir)})
+        assert resp.status_code == 200
+        assert resp.json()["path"] == str(project_dir / "run.py")
+        assert captured == [("选择项目启动文件", str(project_dir.resolve()))]

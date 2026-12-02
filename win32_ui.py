@@ -91,6 +91,7 @@ if os.name == "nt":
     FOS_PICKFOLDERS = 0x00000020
     FOS_FORCEFILESYSTEM = 0x00000040
     FOS_PATHMUSTEXIST = 0x00000800
+    FOS_FILEMUSTEXIST = 0x00001000
     SIGDN_FILESYSPATH = 0x80058000
     HRESULT_CANCELLED = -2147023673  # 0x800704C7
 
@@ -113,6 +114,7 @@ if os.name == "nt":
 
     CLSID_FileOpenDialog = GUID.from_str("{DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}")
     IID_IFileOpenDialog = GUID.from_str("{D57C7288-D4AD-4768-BE02-9D969532D960}")
+    IID_IShellItem = GUID.from_str("{43826D1E-E718-42EE-BC55-A1E261C37BFE}")
 
     class WNDCLASSEXW(ctypes.Structure):
         _fields_ = [
@@ -260,6 +262,10 @@ if os.name == "nt":
     shell32.SHBrowseForFolderW.restype = ctypes.c_void_p
     shell32.SHGetPathFromIDListW.argtypes = [ctypes.c_void_p, wintypes.LPWSTR]
     shell32.SHGetPathFromIDListW.restype = wintypes.BOOL
+    shell32.SHCreateItemFromParsingName.argtypes = [
+        wintypes.LPCWSTR, ctypes.c_void_p, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p),
+    ]
+    shell32.SHCreateItemFromParsingName.restype = ctypes.c_long
 
     kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
     kernel32.GetModuleHandleW.restype = wintypes.HMODULE
@@ -428,7 +434,12 @@ def _create_foreground_owner() -> wintypes.HWND | None:
     return owner
 
 
-def _select_folder_ifileopendialog(title: str) -> str | None:
+def _select_path_ifileopendialog(
+    title: str,
+    *,
+    pick_folders: bool = True,
+    initial_dir: str | None = None,
+) -> str | None:
     hr = ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
     initialized = hr in (0, 1)  # S_OK or S_FALSE
     dialog = ctypes.c_void_p()
@@ -454,8 +465,27 @@ def _select_folder_ifileopendialog(title: str) -> str | None:
 
         options = wintypes.DWORD()
         get_options(dialog, ctypes.byref(options))
-        set_options(dialog, options.value | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+        mode_flag = FOS_PICKFOLDERS if pick_folders else FOS_FILEMUSTEXIST
+        set_options(dialog, options.value | mode_flag | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
         set_title(dialog, title)
+
+        if initial_dir:
+            folder_item = ctypes.c_void_p()
+            if (
+                shell32.SHCreateItemFromParsingName(
+                    initial_dir,
+                    None,
+                    ctypes.byref(IID_IShellItem),
+                    ctypes.byref(folder_item),
+                )
+                == 0
+                and folder_item
+            ):
+                try:
+                    set_folder = _com_method(dialog, 12, ctypes.c_long, ctypes.c_void_p)
+                    set_folder(dialog, folder_item)
+                finally:
+                    _com_method(folder_item, 2, ctypes.c_ulong)(folder_item)
 
         show_hr = show(dialog, owner)
         if show_hr == HRESULT_CANCELLED:
@@ -481,6 +511,7 @@ def _select_folder_ifileopendialog(title: str) -> str | None:
             _com_method(dialog, 2, ctypes.c_ulong)(dialog)
         if initialized:
             ole32.CoUninitialize()
+
 
 
 def _select_folder_shbrowse(title: str) -> str | None:
@@ -509,32 +540,63 @@ def _select_folder_shbrowse(title: str) -> str | None:
 
 _TRAY_HWND_LOCK = threading.Lock()
 _ACTIVE_TRAY_HWND: wintypes.HWND | None = None
-_TRAY_PICK_REQUESTS: queue.Queue[tuple[str, threading.Event, dict[str, object]]] = queue.Queue()
+_TRAY_PICK_REQUESTS: queue.Queue[
+    tuple[str, bool, str | None, threading.Event, dict[str, object]]
+] = queue.Queue()
 
 
-def _select_folder_on_current_thread(title: str) -> str | None:
-    try:
-        return _select_folder_ifileopendialog(title)
-    except Exception:
-        return _select_folder_shbrowse(title)
+def _select_path_on_current_thread(
+    title: str,
+    *,
+    pick_folders: bool = True,
+    initial_dir: str | None = None,
+) -> str | None:
+    if pick_folders:
+        try:
+            return _select_path_ifileopendialog(title, pick_folders=True, initial_dir=initial_dir)
+        except Exception:
+            return _select_folder_shbrowse(title)
+    return _select_path_ifileopendialog(title, pick_folders=False, initial_dir=initial_dir)
 
 
-def select_folder_native(title: str = "选择项目文件夹") -> str | None:
-    if os.name != "nt":
-        raise RuntimeError("当前系统不支持 Win32 原生文件夹选择器")
+def _dispatch_native_picker(
+    title: str,
+    *,
+    pick_folders: bool = True,
+    initial_dir: str | None = None,
+) -> str | None:
     enable_dpi_awareness()
     with _TRAY_HWND_LOCK:
         tray_hwnd = _ACTIVE_TRAY_HWND
     if tray_hwnd:
         done = threading.Event()
         box: dict[str, object] = {}
-        _TRAY_PICK_REQUESTS.put((title, done, box))
+        _TRAY_PICK_REQUESTS.put((title, pick_folders, initial_dir, done, box))
         if user32.PostMessageW(tray_hwnd, WM_PICK_FOLDER, 0, 0):
             done.wait()
             if "error" in box:
                 raise box["error"]  # type: ignore[misc]
             return box.get("path")  # type: ignore[return-value]
-    return _select_folder_on_current_thread(title)
+    return _select_path_on_current_thread(
+        title,
+        pick_folders=pick_folders,
+        initial_dir=initial_dir,
+    )
+
+
+def select_folder_native(title: str = "选择项目文件夹") -> str | None:
+    if os.name != "nt":
+        raise RuntimeError("当前系统不支持 Win32 原生文件夹选择器")
+    return _dispatch_native_picker(title, pick_folders=True)
+
+
+def select_file_native(
+    title: str = "选择项目启动文件",
+    initial_dir: str | None = None,
+) -> str | None:
+    if os.name != "nt":
+        raise RuntimeError("当前系统不支持 Win32 原生文件选择器")
+    return _dispatch_native_picker(title, pick_folders=False, initial_dir=initial_dir)
 
 
 _PERSONALIZE_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
@@ -872,11 +934,15 @@ class TrayManager:
                 _apply_menu_theme(hwnd, prefer_system_theme=False)
             while True:
                 try:
-                    title, done, box = _TRAY_PICK_REQUESTS.get_nowait()
+                    title, pick_folders, initial_dir, done, box = _TRAY_PICK_REQUESTS.get_nowait()
                 except queue.Empty:
                     break
                 try:
-                    box["path"] = _select_folder_on_current_thread(title)
+                    box["path"] = _select_path_on_current_thread(
+                        title,
+                        pick_folders=pick_folders,
+                        initial_dir=initial_dir,
+                    )
                 except Exception as exc:
                     box["error"] = exc
                 finally:

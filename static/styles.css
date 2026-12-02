@@ -488,7 +488,11 @@
     .input:focus { border-color: var(--accent); outline: none; box-shadow: var(--focus); }
     textarea.input { min-height: 82px; resize: vertical; line-height: 1.5; font-family: "Cascadia Code", Consolas, monospace; font-size: 12px; }
     .path-box { padding: 10px 11px; border-radius: 9px; background: var(--surface-muted); color: var(--text-secondary); font-family: "Cascadia Code", Consolas, monospace; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+    .detector-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
     .detected { display: inline-flex; align-items: center; gap: 7px; width: fit-content; border-radius: 999px; padding: 5px 9px; color: var(--accent); background: var(--accent-soft); font-size: 11px; font-weight: 700; }
+    .detected.unmatched { color: var(--danger); background: var(--danger-soft); }
+    .button-sm { min-height: 32px; padding: 5px 11px; border-radius: 8px; font-size: 12px; }
+    .button-sm svg { width: 14px; height: 14px; }
 
     .toast-region { position: fixed; z-index: 100; right: 20px; bottom: 20px; display: grid; gap: 10px; pointer-events: none; }
     .toast { max-width: min(390px, calc(100vw - 40px)); padding: 12px 15px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--surface-raised); box-shadow: var(--shadow-dialog); font-size: 13px; line-height: 1.45; animation: toast-in .18s ease-out; }

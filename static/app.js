@@ -60,6 +60,7 @@
     const form = document.querySelector('#project-form');
     const addButton = document.querySelector('#add-project');
     const compactButton = document.querySelector('#toggle-compact');
+    const pickEntryButton = document.querySelector('#pick-entry-file');
 
     async function api(url, options = {}) {
       const response = await fetch(url, {
@@ -686,12 +687,20 @@
 
     function openProjectDialog(project, detector, editingId = null) {
       state.editingId = editingId;
+      const unmatched = !editingId && project.matched === false;
       form.reset();
-      document.querySelector('#dialog-title').textContent = editingId ? '编辑项目信息' : '确认项目信息';
+      document.querySelector('#dialog-title').textContent = editingId
+        ? '编辑项目信息'
+        : (unmatched ? '手动指定启动文件' : '确认项目信息');
       document.querySelector('#dialog-description').textContent = editingId
         ? '修改后的配置将在下次启动时生效。'
-        : '自动识别完成后，你可以在保存前修正配置。';
-      document.querySelector('#detector').textContent = detector;
+        : (unmatched
+          ? '未自动匹配到启动文件，你可以点击“指定启动文件”或直接填写启动命令。'
+          : '自动识别完成后，你可以在保存前修正配置。');
+      const detectorEl = document.querySelector('#detector');
+      detectorEl.textContent = detector;
+      detectorEl.classList.toggle('unmatched', unmatched);
+      pickEntryButton.classList.toggle('button-primary', unmatched);
       document.querySelector('#project-path').textContent = project.path;
       document.querySelector('#path-input').value = project.path;
       document.querySelector('#name-input').value = project.name;
@@ -700,7 +709,43 @@
       document.querySelector('#port-input').value = project.port;
       document.querySelector('#save-project').textContent = editingId ? '保存修改' : '保存项目';
       dialog.showModal();
-      document.querySelector('#name-input').focus();
+      if (unmatched) {
+        pickEntryButton.focus();
+      } else {
+        document.querySelector('#name-input').focus();
+      }
+    }
+
+    async function pickEntryFile() {
+      const projectPath = document.querySelector('#path-input').value;
+      if (!projectPath) return;
+      const original = pickEntryButton.innerHTML;
+      pickEntryButton.disabled = true;
+      pickEntryButton.innerHTML = '<span class="spinner" aria-hidden="true"></span><span>选择中</span>';
+      try {
+        const picked = await api('/api/picker/file', {
+          method: 'POST',
+          body: JSON.stringify({ initial_dir: projectPath })
+        });
+        if (!picked.path) return;
+        pickEntryButton.innerHTML = '<span class="spinner" aria-hidden="true"></span><span>识别中</span>';
+        const inspected = await api('/api/projects/inspect', {
+          method: 'POST',
+          body: JSON.stringify({ path: projectPath, entry_file: picked.path })
+        });
+        const detectorEl = document.querySelector('#detector');
+        detectorEl.textContent = inspected.detector;
+        detectorEl.classList.remove('unmatched');
+        pickEntryButton.classList.remove('button-primary');
+        document.querySelector('#type-input').value = inspected.type;
+        document.querySelector('#command-input').value = inspected.command;
+        document.querySelector('#command-input').focus();
+      } catch (error) {
+        showToast(error.message, 'error');
+      } finally {
+        pickEntryButton.disabled = false;
+        pickEntryButton.innerHTML = original;
+      }
     }
 
     async function beginAdd() {
@@ -841,6 +886,7 @@
       state.selectingText = false;
     });
     form.addEventListener('submit', saveProject);
+    pickEntryButton.addEventListener('click', pickEntryFile);
     document.querySelector('#close-dialog').addEventListener('click', () => dialog.close());
     document.querySelector('#cancel-dialog').addEventListener('click', () => dialog.close());
     dialog.addEventListener('close', () => {

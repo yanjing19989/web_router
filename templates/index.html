@@ -81,7 +81,13 @@
       <div class="dialog-body">
         <div class="field">
           <label>识别结果</label>
-          <span class="detected" id="detector">—</span>
+          <div class="detector-row">
+            <span class="detected" id="detector">—</span>
+            <button class="button button-sm" id="pick-entry-file" type="button">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6M12 18v-6m-3 3h6"/></svg>
+              <span>指定启动文件</span>
+            </button>
+          </div>
         </div>
         <div class="field">
           <label>项目路径</label>
@@ -104,7 +110,7 @@
         </div>
         <div class="field">
           <label for="command-input">启动命令 <span class="field-hint">支持 {port} 占位符</span></label>
-          <textarea class="input" id="command-input" name="command" required spellcheck="false"></textarea>
+          <textarea class="input" id="command-input" name="command" required spellcheck="false" placeholder="点击上方“指定启动文件”或直接输入启动命令"></textarea>
         </div>
         <div class="field">
           <label for="port-input">端口 <span class="field-hint">允许范围 3000–8999</span></label>

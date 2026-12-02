@@ -28,7 +28,7 @@ try:
 except ImportError:  # pragma: no cover - fallback when psutil is unavailable
     psutil = None  # type: ignore[assignment]
 
-from win32_ui import ProcessJob, SingleInstanceMutex, TrayManager, open_folder_foreground, select_folder_native
+from win32_ui import ProcessJob, SingleInstanceMutex, TrayManager, open_folder_foreground, select_file_native, select_folder_native
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -74,10 +74,22 @@ def port_is_available(port: int) -> bool:
         sock.close()
 
 
-def validate_inspect_payload(data: Any) -> str:
+def validate_inspect_payload(data: Any) -> tuple[str, str | None]:
     if not isinstance(data, dict) or not isinstance(data.get("path"), str):
         raise LauncherError(422, "请求参数无效：缺少 path")
-    return data["path"]
+    entry_file = data.get("entry_file")
+    if entry_file is not None and not isinstance(entry_file, str):
+        raise LauncherError(422, "请求参数无效：entry_file 必须是字符串")
+    return data["path"], entry_file.strip() or None if isinstance(entry_file, str) else None
+
+
+def validate_file_picker_payload(data: Any) -> str | None:
+    if not isinstance(data, dict):
+        raise LauncherError(422, "请求体必须是 JSON 对象")
+    initial_dir = data.get("initial_dir")
+    if initial_dir is not None and not isinstance(initial_dir, str):
+        raise LauncherError(422, "请求参数无效：initial_dir 必须是字符串")
+    return initial_dir.strip() or None if isinstance(initial_dir, str) else None
 
 
 def validate_project_payload(data: Any) -> dict[str, Any]:
@@ -561,18 +573,28 @@ class LauncherService:
                 return port
         raise LauncherError(409, "没有可用的项目端口")
 
-    def inspect(self, path_value: str) -> dict:
+    def inspect(self, path_value: str, entry_file_value: str | None = None) -> dict:
         path = canonical_path(path_value)
         if not path.is_dir():
             raise LauncherError(422, "请选择有效的项目目录")
 
-        detection = detect_project(path)
-        if detection is None:
-            raise LauncherError(422, "未识别到可运行的 npm、Python 或静态项目")
+        if entry_file_value:
+            detection = detect_entry_file(path, canonical_path(entry_file_value))
+            matched = True
+        else:
+            detection = detect_project(path)
+            matched = detection is not None
+            if detection is None:
+                detection = {
+                    "type": "python",
+                    "command": "",
+                    "detector": "未识别到启动文件",
+                }
         return {
             "path": str(path),
             "name": path.name,
             "port": self.allocate_port(),
+            "matched": matched,
             **detection,
         }
 
@@ -862,49 +884,154 @@ def python_module_entries(path: Path) -> list[tuple[str, Path]]:
     return entries
 
 
+def _npm_run_cmd(script: str, prefix_dir: Path | None = None) -> str:
+    if prefix_dir is not None and str(prefix_dir) not in ("", "."):
+        return f"npm --prefix {shell_quote(prefix_dir)} run {script}"
+    return f"npm run {script}"
+
+
+def _detect_package_json(
+    package_file: Path,
+    prefix_dir: Path | None = None,
+) -> dict | None:
+    try:
+        package = json.loads(package_file.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        package = {}
+    scripts = package.get("scripts") if isinstance(package, dict) else None
+    if not isinstance(scripts, dict):
+        return None
+    script = next(
+        (name for name in ("dev", "start", "serve") if scripts.get(name)),
+        None,
+    )
+    if not script:
+        return None
+
+    regular_dependencies = package.get("dependencies") or {}
+    development_dependencies = package.get("devDependencies") or {}
+    dependencies = {
+        **(regular_dependencies if isinstance(regular_dependencies, dict) else {}),
+        **(
+            development_dependencies
+            if isinstance(development_dependencies, dict)
+            else {}
+        ),
+    }
+    script_body = str(scripts[script]).lower()
+    dependency_names = {str(name).lower() for name in dependencies}
+    npm_cmd = _npm_run_cmd(script, prefix_dir)
+    if "vite" in dependency_names or re.search(r"(^|\s)vite(\s|$)", script_body):
+        command = f"{npm_cmd} -- --host {HOST} --port {{port}}"
+        detector = "Vite"
+    elif "next" in dependency_names or re.search(r"(^|\s)next(\s|$)", script_body):
+        command = f"{npm_cmd} -- -H {HOST} -p {{port}}"
+        detector = "Next.js"
+    elif "react-scripts" in dependency_names or "react-scripts" in script_body:
+        command = npm_cmd
+        detector = "react-scripts"
+    else:
+        command = npm_cmd
+        detector = f"npm · {script}"
+    return {"type": "npm", "command": command, "detector": detector}
+
+
+def _detect_python_framework(candidate: Path, interpreter: str) -> dict | None:
+    source = read_source(candidate)
+    module = candidate.stem
+    if re.search(r"\bFastAPI\s*\(", source):
+        return {
+            "type": "python",
+            "command": f"{interpreter} -m uvicorn {module}:app --host {HOST} --port {{port}}",
+            "detector": "FastAPI",
+        }
+    if re.search(r"\bFlask\s*\(", source):
+        return {
+            "type": "python",
+            "command": (
+                f"{interpreter} -m flask --app {module}:app run "
+                f"--host {HOST} --port {{port}}"
+            ),
+            "detector": "Flask",
+        }
+    return None
+
+
+def detect_entry_file(project_path: Path, entry_file: Path) -> dict:
+    if not entry_file.is_file():
+        raise LauncherError(422, "请选择有效的项目启动文件")
+
+    try:
+        rel_path = entry_file.relative_to(project_path)
+        target_arg = str(rel_path)
+        display_name = rel_path.as_posix()
+        in_root = entry_file.parent == project_path
+        rel_parent = rel_path.parent
+    except ValueError:
+        target_arg = str(entry_file)
+        display_name = entry_file.name
+        in_root = False
+        rel_parent = entry_file.parent
+
+    name_lower = entry_file.name.casefold()
+    suffix = entry_file.suffix.lower()
+    interpreter = shell_quote(python_executable(project_path))
+
+    if name_lower == "package.json":
+        prefix_dir = None if in_root else rel_parent
+        detected = _detect_package_json(entry_file, prefix_dir=prefix_dir)
+        if detected is not None:
+            return {**detected, "detector": f"手动指定 · {detected['detector']}"}
+        return {
+            "type": "npm",
+            "command": _npm_run_cmd("dev", prefix_dir),
+            "detector": f"手动指定 · {display_name}",
+        }
+
+    if suffix == ".py":
+        if name_lower == "manage.py" and in_root:
+            return {
+                "type": "python",
+                "command": f"{interpreter} manage.py runserver {HOST}:{{port}}",
+                "detector": "手动指定 · Django",
+            }
+        if in_root and entry_file.stem.isidentifier():
+            framework = _detect_python_framework(entry_file, interpreter)
+            if framework is not None:
+                return {**framework, "detector": f"手动指定 · {framework['detector']} ({display_name})"}
+        return {
+            "type": "python",
+            "command": f"{interpreter} {shell_quote(target_arg)} --host {HOST} --port {{port}}",
+            "detector": f"手动指定 · {display_name}",
+        }
+
+    if suffix in {".html", ".htm"}:
+        extra = "" if in_root else f" --directory {shell_quote(rel_parent)}"
+        return {
+            "type": "static",
+            "command": f"{interpreter} -m http.server {{port}} --bind {HOST}{extra}",
+            "detector": f"手动指定 · {display_name}",
+        }
+
+    if suffix in {".js", ".mjs", ".cjs"}:
+        return {"type": "npm", "command": f"node {shell_quote(target_arg)}", "detector": f"手动指定 · {display_name}"}
+
+    if suffix == ".ps1":
+        return {
+            "type": "python",
+            "command": f"powershell -ExecutionPolicy Bypass -File {shell_quote(target_arg)}",
+            "detector": f"手动指定 · {display_name}",
+        }
+
+    return {"type": "python", "command": shell_quote(target_arg), "detector": f"手动指定 · {display_name}"}
+
+
 def detect_project(path: Path) -> dict | None:
     package_file = path / "package.json"
     if package_file.is_file():
-        try:
-            package = json.loads(package_file.read_text(encoding="utf-8-sig"))
-        except (OSError, json.JSONDecodeError):
-            package = {}
-        scripts = package.get("scripts") if isinstance(package, dict) else None
-        if isinstance(scripts, dict):
-            script = next(
-                (name for name in ("dev", "start", "serve") if scripts.get(name)),
-                None,
-            )
-            if script:
-                regular_dependencies = package.get("dependencies") or {}
-                development_dependencies = package.get("devDependencies") or {}
-                dependencies = {
-                    **(regular_dependencies if isinstance(regular_dependencies, dict) else {}),
-                    **(
-                        development_dependencies
-                        if isinstance(development_dependencies, dict)
-                        else {}
-                    ),
-                }
-                script_body = str(scripts[script]).lower()
-                dependency_names = {str(name).lower() for name in dependencies}
-                if "vite" in dependency_names or re.search(r"(^|\s)vite(\s|$)", script_body):
-                    command = (
-                        f"npm run {script} -- --host {HOST} --port {{port}}"
-                    )
-                    detector = "Vite"
-                elif "next" in dependency_names or re.search(
-                    r"(^|\s)next(\s|$)", script_body
-                ):
-                    command = f"npm run {script} -- -H {HOST} -p {{port}}"
-                    detector = "Next.js"
-                elif "react-scripts" in dependency_names or "react-scripts" in script_body:
-                    command = f"npm run {script}"
-                    detector = "react-scripts"
-                else:
-                    command = f"npm run {script}"
-                    detector = f"npm · {script}"
-                return {"type": "npm", "command": command, "detector": detector}
+        detected = _detect_package_json(package_file)
+        if detected is not None:
+            return detected
 
     interpreter = shell_quote(python_executable(path))
     if (path / "manage.py").is_file():
@@ -935,25 +1062,9 @@ def detect_project(path: Path) -> dict | None:
         if candidate.is_file()
     ]
     for candidate in candidates:
-        source = read_source(candidate)
-        module = candidate.stem
-        if re.search(r"\bFastAPI\s*\(", source):
-            return {
-                "type": "python",
-                "command": (
-                    f"{interpreter} -m uvicorn {module}:app --host {HOST} --port {{port}}"
-                ),
-                "detector": "FastAPI",
-            }
-        if re.search(r"\bFlask\s*\(", source):
-            return {
-                "type": "python",
-                "command": (
-                    f"{interpreter} -m flask --app {module}:app run "
-                    f"--host {HOST} --port {{port}}"
-                ),
-                "detector": "Flask",
-            }
+        framework = _detect_python_framework(candidate, interpreter)
+        if framework is not None:
+            return framework
     if candidates:
         candidate = candidates[0]
         return {
@@ -976,6 +1087,18 @@ def detect_project(path: Path) -> dict | None:
 def select_folder() -> str | None:
     try:
         return select_folder_native("选择项目文件夹")
+    except RuntimeError as exc:
+        raise LauncherError(500, str(exc)) from exc
+
+
+def select_file(initial_dir: str | None = None) -> str | None:
+    resolved_dir: str | None = None
+    if initial_dir:
+        candidate = canonical_path(initial_dir)
+        if candidate.is_dir():
+            resolved_dir = str(candidate)
+    try:
+        return select_file_native("选择项目启动文件", initial_dir=resolved_dir)
     except RuntimeError as exc:
         raise LauncherError(500, str(exc)) from exc
 
@@ -1111,9 +1234,13 @@ class LauncherRequestHandler(BaseHTTPRequestHandler):
                 if path == "/api/picker":
                     self._send_json(HTTPStatus.OK, {"path": select_folder()})
                     return
+                if path == "/api/picker/file":
+                    initial_dir = validate_file_picker_payload(self._read_json())
+                    self._send_json(HTTPStatus.OK, {"path": select_file(initial_dir)})
+                    return
                 if path == "/api/projects/inspect":
-                    target = validate_inspect_payload(self._read_json())
-                    self._send_json(HTTPStatus.OK, self.service.inspect(target))
+                    target, entry_file = validate_inspect_payload(self._read_json())
+                    self._send_json(HTTPStatus.OK, self.service.inspect(target, entry_file))
                     return
                 if path == "/api/projects":
                     payload = validate_project_payload(self._read_json())
