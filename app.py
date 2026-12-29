@@ -558,7 +558,7 @@ class ProcessManager:
 
         job_pids_list = [cls._job_pids(runtime) for runtime in runtimes]
         fallback_count = sum(pids is None for pids in job_pids_list)
-        children_map = cls._build_children_map() if fallback_count > 1 else None
+        children_map = cls._build_children_map() if fallback_count > 0 else None
         processes: list[Any] = []
         seen: set[int] = set()
         for runtime, job_pids in zip(runtimes, job_pids_list):
