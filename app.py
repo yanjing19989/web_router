@@ -12,6 +12,7 @@ import signal
 import socket
 import stat
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -263,31 +264,22 @@ class ProcessManager:
                 args = ["/bin/sh", "-c", command]
                 creation_flags = 0
 
+            stderr_file = None
             try:
+                stderr_file = tempfile.TemporaryFile()
                 process = subprocess.Popen(
                     args,
                     cwd=project["path"],
                     env=environment,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
+                    stderr=stderr_file,
                     creationflags=creation_flags,
                 )
             except OSError as exc:
+                if stderr_file is not None:
+                    stderr_file.close()
                 raise LauncherError(500, f"启动失败：{exc}") from exc
-
-            stderr_lines: collections.deque[bytes] = collections.deque(maxlen=6)
-            capturing = threading.Event()
-            capturing.set()
-            drainer = None
-            stderr_stream = getattr(process, "stderr", None)
-            if stderr_stream is not None:
-                drainer = threading.Thread(
-                    target=self._drain_stderr,
-                    args=(stderr_stream, stderr_lines, capturing),
-                    daemon=True,
-                )
-                drainer.start()
 
             job = ProcessJob()
             job.assign(process)
@@ -297,13 +289,12 @@ class ProcessManager:
         try:
             process.wait(timeout=0.2)
         except subprocess.TimeoutExpired:
-            capturing.clear()
+            stderr_file.close()
             return
         with self._lock:
             self._runtimes.pop(project_id, None)
         job.close()
-        if drainer is not None:
-            drainer.join(timeout=0.2)
+        stderr_lines = self._read_stderr_tail(stderr_file)
         detail = self._format_stderr(stderr_lines)
         message = f"启动命令已退出，退出码：{process.returncode}"
         if detail:
@@ -311,21 +302,15 @@ class ProcessManager:
         raise LauncherError(500, message)
 
     @staticmethod
-    def _drain_stderr(
-        stream: Any,
-        lines: collections.deque[bytes],
-        capturing: threading.Event,
-    ) -> None:
+    def _read_stderr_tail(stream: Any, max_bytes: int = 16384) -> collections.deque[bytes]:
+        lines: collections.deque[bytes] = collections.deque(maxlen=6)
         try:
-            while capturing.is_set():
-                line = stream.readline(1024)
-                if not line:
-                    return
+            stream.seek(0, os.SEEK_END)
+            size = stream.tell()
+            stream.seek(max(0, size - max_bytes), os.SEEK_SET)
+            for line in stream.read().splitlines():
                 if line.strip():
-                    lines.append(line)
-            lines.clear()
-            while stream.read(4096):
-                pass
+                    lines.append(line + b"\n")
         except OSError:
             pass
         finally:
@@ -333,6 +318,7 @@ class ProcessManager:
                 stream.close()
             except OSError:
                 pass
+        return lines
 
     @staticmethod
     def _format_stderr(lines: collections.deque[bytes]) -> str:
